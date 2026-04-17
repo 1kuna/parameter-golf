@@ -1,0 +1,30 @@
+ninja_required_version = 1.3
+cxx = c++
+
+cflags = -DTORCH_EXTENSION_NAME=lao_attention_cpu_ext -DTORCH_API_INCLUDE_EXTENSION_H -isystem /Users/zach/Documents/Git/parameter-golf/.venv/lib/python3.13/site-packages/torch/include -isystem /Users/zach/Documents/Git/parameter-golf/.venv/lib/python3.13/site-packages/torch/include/torch/csrc/api/include -isystem /opt/miniconda3/include/python3.13 -fPIC -std=c++17
+post_cflags = 
+cuda_dlink_post_cflags = 
+sycl_dlink_post_cflags = 
+ldflags = -shared -L/Users/zach/Documents/Git/parameter-golf/.venv/lib/python3.13/site-packages/torch/lib -lc10 -ltorch_cpu -ltorch -ltorch_python -undefined dynamic_lookup
+
+rule compile
+  command = $cxx -MMD -MF $out.d $cflags -c $in -o $out $post_cflags
+  depfile = $out.d
+  deps = gcc
+
+
+
+
+
+rule link
+  command = $cxx $in $ldflags -o $out
+
+build lao_attention_cpu.o: compile /Users/zach/Documents/Git/parameter-golf/src/lao/csrc/lao_attention_cpu.cpp
+
+
+
+
+
+build lao_attention_cpu_ext.so: link lao_attention_cpu.o
+
+default lao_attention_cpu_ext.so

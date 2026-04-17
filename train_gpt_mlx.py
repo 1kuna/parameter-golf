@@ -16,6 +16,7 @@ import time
 import uuid
 import zlib
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,9 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_unflatten
+
+from src.lao import LAOConfig
+from src.lao.module import lao_score_scale
 
 # ==============================================================================
 # SHARD FORMAT + COMPUTE DTYPE
@@ -52,6 +56,7 @@ class Hyperparameters:
     val_loss_every: int = int(os.environ.get("VAL_LOSS_EVERY", 0))
     # Validation always uses the full fineweb_val split.
     val_batch_size: int = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
+    val_token_limit: int = int(os.environ.get("VAL_TOKEN_LIMIT", 0))
     train_log_every: int = int(os.environ.get("TRAIN_LOG_EVERY", 200))
     train_batch_tokens: int = int(os.environ.get("TRAIN_BATCH_TOKENS", 524_288))
     grad_accum_steps: int = int(os.environ.get("GRAD_ACCUM_STEPS", 8))
@@ -76,6 +81,15 @@ class Hyperparameters:
     logit_softcap: float = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
     rope_base: float = float(os.environ.get("ROPE_BASE", 10000.0))
     qk_gain_init: float = float(os.environ.get("QK_GAIN_INIT", 1.5))
+    use_lao: bool = bool(int(os.environ.get("USE_LAO", "0")))
+    lao_chunk_size: int = int(os.environ.get("LAO_CHUNK_SIZE", 64))
+    lao_d_kq: int = int(os.environ.get("LAO_D_KQ", 16))
+    lao_d_lao: int = int(os.environ.get("LAO_D_LAO", model_dim))
+    lao_score_alpha: float = float(os.environ.get("LAO_SCORE_ALPHA", 1.0))
+    lao_bias_softcap: float = float(os.environ.get("LAO_BIAS_SOFTCAP", 0.0))
+    lao_smoothing_steps: int = int(os.environ.get("LAO_SMOOTHING_STEPS", 1))
+    lao_pooling_type: str = os.environ.get("LAO_POOLING_TYPE", "mean")
+    lao_freeze_k_proj: bool = bool(int(os.environ.get("LAO_FREEZE_K_PROJ", "0")))
 
     # Optimizer. We keep the same per-group defaults as train_gpt.py.
     beta1: float = float(os.environ.get("BETA1", 0.9))
@@ -288,6 +302,107 @@ class RMSNormNoWeight(nn.Module):
         return rms_norm(x)
 
 
+@dataclass
+class AttentionPrior:
+    q_lao: mx.array
+    k_lao: mx.array
+    chunk_assignment: mx.array
+    score_scale: float = 1.0
+    bias_softcap: float = 0.0
+
+
+def _causal_mask(scores: mx.array) -> mx.array:
+    q_pos = mx.arange(scores.shape[-2], dtype=mx.int32)[None, None, :, None]
+    k_pos = mx.arange(scores.shape[-1], dtype=mx.int32)[None, None, None, :]
+    return mx.where(k_pos > q_pos, mx.array(-1e9, dtype=scores.dtype), scores)
+
+
+class LAO(nn.Module):
+    def __init__(self, dim: int, config: LAOConfig):
+        super().__init__()
+        self.config = config
+        self.summary_proj = CastedLinear(dim, config.d_lao)
+        self.q_proj = CastedLinear(dim, config.num_heads * config.d_kq)
+        self.k_proj = CastedLinear(config.d_lao, config.num_heads * config.d_kq)
+        self.k_proj.weight = mx.zeros_like(self.k_proj.weight)
+
+    def k_proj_norm(self) -> float:
+        return float(mx.sqrt(mx.sum(self.k_proj.weight.astype(mx.float32) ** 2)).item())
+
+    def _chunk_assignment(self, seqlen: int) -> mx.array:
+        return mx.arange(seqlen, dtype=mx.int32) // self.config.chunk_size
+
+    def _pool_chunk_summaries(self, hidden_states: mx.array, num_chunks: int) -> mx.array:
+        batch_size, seqlen, dim = hidden_states.shape
+        padded_len = num_chunks * self.config.chunk_size
+        pad_len = padded_len - seqlen
+        padded_hidden = mx.pad(hidden_states, ((0, 0), (0, pad_len), (0, 0)))
+        token_mask = mx.pad(mx.ones((seqlen,), dtype=mx.float32), ((0, pad_len),))
+        hidden_grouped = padded_hidden.reshape(batch_size, num_chunks, self.config.chunk_size, dim)
+        mask_grouped = token_mask.reshape(1, num_chunks, self.config.chunk_size, 1)
+        sums = mx.sum(hidden_grouped * mask_grouped, axis=2)
+        counts = mx.maximum(mx.sum(mask_grouped, axis=2), mx.array(1.0, dtype=mx.float32))
+        return sums / counts
+
+    def _smooth_keys(self, keys: mx.array) -> mx.array:
+        if self.config.smoothing_steps <= 0:
+            return keys
+        smoothed = keys
+        for _ in range(self.config.smoothing_steps):
+            prev = mx.concatenate([mx.zeros_like(smoothed[:, :1]), smoothed[:, :-1]], axis=1)
+            smoothed = 0.5 * smoothed + 0.5 * prev
+        return smoothed
+
+    def __call__(self, hidden_states: mx.array) -> AttentionPrior:
+        batch_size, seqlen, _ = hidden_states.shape
+        num_chunks = (seqlen + self.config.chunk_size - 1) // self.config.chunk_size
+        chunk_assignment = self._chunk_assignment(seqlen)
+        chunk_summaries = self._pool_chunk_summaries(hidden_states, num_chunks)
+        chunk_latents = self.summary_proj(chunk_summaries)
+        q_lao = self.q_proj(hidden_states).reshape(batch_size, seqlen, self.config.num_heads, self.config.d_kq)
+        k_lao = self.k_proj(chunk_latents).reshape(batch_size, num_chunks, self.config.num_heads, self.config.d_kq)
+        return AttentionPrior(
+            q_lao=q_lao,
+            k_lao=self._smooth_keys(k_lao),
+            chunk_assignment=chunk_assignment,
+            score_scale=lao_score_scale(self.config),
+            bias_softcap=self.config.bias_softcap,
+        )
+
+
+def materialize_lao_bias(prior: AttentionPrior) -> mx.array:
+    scores = mx.einsum("bthd,bkhd->bhtk", prior.q_lao.astype(mx.float32), prior.k_lao.astype(mx.float32))
+    scores = scores * prior.score_scale
+    if prior.bias_softcap > 0:
+        softcap = mx.array(prior.bias_softcap, dtype=scores.dtype)
+        scores = softcap * mx.tanh(scores / softcap)
+    by_position = mx.take(scores, prior.chunk_assignment, axis=-1)
+    query_chunk = prior.chunk_assignment.reshape(1, 1, -1, 1)
+    key_chunk = prior.chunk_assignment.reshape(1, 1, 1, -1)
+    return mx.where(key_chunk < query_chunk, by_position, mx.zeros_like(by_position))
+
+
+def lao_attention(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    prior: AttentionPrior | None,
+    *,
+    scale: float,
+    enable_gqa: bool,
+) -> mx.array:
+    if prior is None:
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")
+    if enable_gqa and k.shape[1] != q.shape[1]:
+        repeat = q.shape[1] // k.shape[1]
+        k = mx.repeat(k, repeat, axis=1)
+        v = mx.repeat(v, repeat, axis=1)
+    scores = mx.matmul(q.astype(mx.float32), k.astype(mx.float32).transpose(0, 1, 3, 2)) * scale
+    scores = _causal_mask(scores + materialize_lao_bias(prior))
+    weights = mx.softmax(scores, axis=-1).astype(q.dtype)
+    return mx.matmul(weights, v)
+
+
 class CausalSelfAttention(nn.Module):
     # - separate q/k/v projections
     # - RMSNorm on q and k before attention
@@ -320,7 +435,7 @@ class CausalSelfAttention(nn.Module):
         self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_base)
         self.scale = self.head_dim ** -0.5
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, prior: AttentionPrior | None = None) -> mx.array:
         bsz, seqlen, dim = x.shape
         q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
         k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
@@ -329,7 +444,7 @@ class CausalSelfAttention(nn.Module):
         q = self.rope(rms_norm(q).astype(COMPUTE_DTYPE))
         k = self.rope(rms_norm(k).astype(COMPUTE_DTYPE))
         q = q * self.q_gain.astype(q.dtype)[None, :, None, None]
-        y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal")
+        y = lao_attention(q, k, v, prior, scale=self.scale, enable_gqa=(self.num_kv_heads != self.num_heads))
         y = y.transpose(0, 2, 1, 3).reshape(bsz, seqlen, dim)
         return self.proj(y)
 
@@ -366,10 +481,11 @@ class Block(nn.Module):
         self.mlp_scale = mx.ones((dim,), dtype=mx.float32)
         self.resid_mix = mx.array(np.stack((np.ones((dim,), dtype=np.float32), np.zeros((dim,), dtype=np.float32))))
 
-    def __call__(self, x: mx.array, x0: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, x0: mx.array, lao: LAO | None = None) -> mx.array:
         mix = self.resid_mix.astype(x.dtype)
         x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
+        prior = lao(x) if lao is not None else None
+        attn_out = self.attn(self.attn_norm(x), prior=prior)
         x = x + self.attn_scale.astype(x.dtype)[None, None, :] * attn_out
         x = x + self.mlp_scale.astype(x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
         return x
@@ -382,12 +498,13 @@ class GPT(nn.Module):
     # - tied embeddings for the LM head (the baseline default setup)
     def __init__(self, vocab_size: int, num_layers: int, dim: int, num_heads: int, num_kv_heads: int, mlp_mult: int,
                  logit_chunk_tokens: int, logit_softcap: float, rope_base: float, tied_embed_init_std: float,
-                 qk_gain_init: float):
+                 qk_gain_init: float, lao_config: LAOConfig | None = None):
         super().__init__()
         if logit_softcap <= 0.0:
             raise ValueError(f"logit_softcap must be positive, got {logit_softcap}")
         self.logit_chunk_tokens = logit_chunk_tokens
         self.logit_softcap = logit_softcap
+        self.lao = LAO(dim, lao_config) if lao_config is not None else None
 
         self.tok_emb = nn.Embedding(vocab_size, dim)
         self.num_encoder_layers = num_layers // 2
@@ -417,7 +534,7 @@ class GPT(nn.Module):
         skips: list[mx.array] = []
 
         for i in range(self.num_encoder_layers):
-            x = self.blocks[i](x, x0)
+            x = self.blocks[i](x, x0, self.lao)
             skips.append(x)
         for i in range(self.num_decoder_layers):
             # Odd layer counts have one more decoder block than encoder block. The baseline only
@@ -425,7 +542,7 @@ class GPT(nn.Module):
             # without an added skip.
             if skips:
                 x = x + self.skip_weights[i].astype(x.dtype)[None, None, :] * skips.pop()
-            x = self.blocks[self.num_encoder_layers + i](x, x0)
+            x = self.blocks[self.num_encoder_layers + i](x, x0, self.lao)
         return self.final_norm(x)
 
     def loss(self, input_ids: mx.array, target_ids: mx.array) -> mx.array:
@@ -487,15 +604,23 @@ class SplitOptimizers:
         self.args = args
         params = dict(tree_flatten(model.parameters()))
         self.embed_key = "tok_emb.weight"
+        matrix_prefixes = ("blocks.", "lao.")
         self.matrix_keys = [
             k
             for k, p in params.items()
-            if k.startswith("blocks.") and p.ndim == 2 and not any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+            if k.startswith(matrix_prefixes)
+            and p.ndim == 2
+            and not any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+            and not (args.lao_freeze_k_proj and k == "lao.k_proj.weight")
         ]
         self.scalar_keys = [
             k
             for k, p in params.items()
-            if k == "skip_weights" or (k.startswith("blocks.") and (p.ndim < 2 or any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)))
+            if k == "skip_weights"
+            or (
+                k.startswith(matrix_prefixes)
+                and (p.ndim < 2 or any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS))
+            )
         ]
 
         self.muon = Muon(self.matrix_keys, params, args)
@@ -722,12 +847,18 @@ def validate_dataset_tokenizer_pair(data_path: str, tokenizer_path: str) -> tupl
     return dataset_dir.name, actual_train_files, expected_train_files
 
 
-def load_validation_tokens(pattern: str, seq_len: int) -> np.ndarray:
+def load_validation_tokens(pattern: str, seq_len: int, token_limit: int = 0) -> np.ndarray:
     files = [Path(p) for p in sorted(glob.glob(pattern))]
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {pattern}")
     # The export pipeline writes the fixed first-50k-doc validation set to fineweb_val_*.
     tokens = np.ascontiguousarray(np.concatenate([load_data_shard(file) for file in files], axis=0))
+    if token_limit > 0:
+        capped = min(tokens.size - 1, token_limit)
+        usable_cap = (capped // seq_len) * seq_len
+        if usable_cap <= 0:
+            raise ValueError(f"VAL_TOKEN_LIMIT={token_limit} is too small for TRAIN_SEQ_LEN={seq_len}")
+        tokens = np.ascontiguousarray(tokens[: usable_cap + 1])
     usable = ((tokens.size - 1) // seq_len) * seq_len
     if usable <= 0:
         raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={seq_len}")
@@ -857,7 +988,7 @@ def main() -> None:
         args.data_path,
         args.tokenizer_path,
     )
-    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len)
+    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len, args.val_token_limit)
 
     base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
         sp, args.vocab_size
@@ -885,6 +1016,20 @@ def main() -> None:
         rope_base=args.rope_base,
         tied_embed_init_std=args.tied_embed_init_std,
         qk_gain_init=args.qk_gain_init,
+        lao_config=(
+            LAOConfig(
+                chunk_size=args.lao_chunk_size,
+                d_kq=args.lao_d_kq,
+                d_lao=args.lao_d_lao,
+                smoothing_steps=args.lao_smoothing_steps,
+                num_heads=args.num_heads,
+                score_alpha=args.lao_score_alpha,
+                bias_softcap=args.lao_bias_softcap,
+                pooling_type=args.lao_pooling_type,
+            )
+            if args.use_lao
+            else None
+        ),
     )
     opt = SplitOptimizers(model, args)
 
@@ -924,6 +1069,14 @@ def main() -> None:
         f"dim:{args.model_dim} heads:{args.num_heads} kv_heads:{args.num_kv_heads} "
         f"seq_len:{args.train_seq_len} tie_embeddings:{args.tie_embeddings}"
     )
+    if args.use_lao:
+        log(
+            f"lao:enabled chunk_size:{args.lao_chunk_size} d_kq:{args.lao_d_kq} "
+            f"d_lao:{args.lao_d_lao} score_alpha:{args.lao_score_alpha} "
+            f"bias_softcap:{args.lao_bias_softcap} "
+            f"smoothing_steps:{args.lao_smoothing_steps} "
+            f"freeze_k_proj:{args.lao_freeze_k_proj}"
+        )
     log(
         f"iterations:{args.iterations} train_batch_tokens:{args.train_batch_tokens} grad_accum_steps:{args.grad_accum_steps} "
         f"microbatch_tokens:{args.microbatch_tokens} microbatch_batch_size:{args.microbatch_tokens // args.train_seq_len} "
@@ -938,6 +1091,8 @@ def main() -> None:
         f"muon_momentum:{args.muon_momentum} muon_steps:{args.muon_backend_steps}"
     )
     log(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
+    if args.val_token_limit > 0:
+        log(f"val_token_limit:{args.val_token_limit}")
     log(f"compute_dtype:{COMPUTE_DTYPE} compile:True")
     log(
         f"dtypes tok_emb:{model.tok_emb.weight.dtype} "
@@ -988,6 +1143,7 @@ def main() -> None:
     stop_after_step: int | None = None
     t0 = time.perf_counter()
     step = 0
+    current_lr_scale = 1.0
     while True:
         last_step = step == args.iterations or (stop_after_step is not None and step >= stop_after_step)
         if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
@@ -1002,9 +1158,11 @@ def main() -> None:
             )
             train_time_ms += 1000.0 * (time.perf_counter() - t0)
             if step % 25 == 0 or last_step:
+                lao_stats = f" lao_k_proj_norm:{model.lao.k_proj_norm():.6f}" if model.lao is not None else ""
                 log(
                     f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
-                    f"train_time:{train_time_ms:.0f}ms step_avg:{train_time_ms / max(step, 1):.2f}ms"
+                    f"train_time:{train_time_ms:.0f}ms step_avg:{train_time_ms / max(step, 1):.2f}ms "
+                    f"lr_scale:{current_lr_scale:.6f}{lao_stats}"
                 )
             t0 = time.perf_counter()
         if last_step:
@@ -1013,6 +1171,7 @@ def main() -> None:
             break
 
         lr_mul = args.lr_mul(step, train_time_ms + 1000.0 * (time.perf_counter() - t0))
+        current_lr_scale = lr_mul
         step_t0 = time.perf_counter()
 
         accum: dict[str, mx.array] | None = None
@@ -1034,9 +1193,11 @@ def main() -> None:
         tok_s = args.train_batch_tokens / (step_ms / 1000.0)
         step += 1
         if args.train_log_every > 0 and (step <= 10 or step % args.train_log_every == 0 or stop_after_step is not None):
+            lao_stats = f" lao_k_proj_norm:{model.lao.k_proj_norm():.6f}" if model.lao is not None else ""
             log(
                 f"step:{step}/{args.iterations} train_loss:{train_loss_value:.4f} "
-                f"train_time:{approx_train_time_ms:.0f}ms step_avg:{approx_train_time_ms / step:.2f}ms tok_s:{tok_s:.0f}"
+                f"train_time:{approx_train_time_ms:.0f}ms step_avg:{approx_train_time_ms / step:.2f}ms "
+                f"lr_scale:{current_lr_scale:.6f} tok_s:{tok_s:.0f}{lao_stats}"
             )
         if max_wallclock_ms is not None and stop_after_step is None and approx_train_time_ms >= max_wallclock_ms:
             stop_after_step = step
@@ -1082,6 +1243,8 @@ def main() -> None:
     q_eval_ms = 1000.0 * (time.perf_counter() - q_t0)
     log(f"final_int8_zlib_roundtrip val_loss:{q_val_loss:.4f} val_bpb:{q_val_bpb:.4f} eval_time:{q_eval_ms:.0f}ms")
     log(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
+    if model.lao is not None:
+        log(f"final_lao_k_proj_norm:{model.lao.k_proj_norm():.8f}")
 
 
 if __name__ == "__main__":

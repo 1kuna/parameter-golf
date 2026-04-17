@@ -27,6 +27,32 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from src.chunk_memory import CompletedChunkMemory, CompletedChunkMemoryConfig
+from src.chunk_memory_attention import (
+    CompletedChunkAttentionMemory,
+    CompletedChunkAttentionMemoryConfig,
+    CompletedChunkAttentionMemoryModule,
+    completed_chunk_memory_attention,
+)
+from src.chunk_modulation import CompletedChunkModulation, CompletedChunkModulationConfig
+from src.chunk_recurrent_memory import (
+    CompletedChunkRecurrentMemory,
+    CompletedChunkRecurrentMemoryConfig,
+    CompletedChunkRecurrentState,
+    CompletedChunkRecurrentStateConfig,
+)
+from src.lao import (
+    LAO,
+    LAOConfig,
+    AttentionPrior,
+    lao_attention,
+    lao_cpp_extension_requested,
+    lao_custom_op_requested,
+    lao_flex_attention_requested,
+    prime_lao_cpp_extension,
+    prime_lao_flex_attention_cache,
+)
+
 # -----------------------------
 # HYPERPARAMETERS
 # -----------------------------
@@ -48,6 +74,7 @@ class Hyperparameters:
     # Validation cadence and batch size. Validation always uses the full fineweb_val split.
     val_batch_size = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
     val_loss_every = int(os.environ.get("VAL_LOSS_EVERY", 1000))
+    val_token_limit = int(os.environ.get("VAL_TOKEN_LIMIT", "0"))
     train_log_every = int(os.environ.get("TRAIN_LOG_EVERY", 200))
 
     # Training length.
@@ -69,6 +96,41 @@ class Hyperparameters:
     tie_embeddings = bool(int(os.environ.get("TIE_EMBEDDINGS", "1")))
     rope_base = float(os.environ.get("ROPE_BASE", 10000.0))
     logit_softcap = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
+    use_lao = bool(int(os.environ.get("USE_LAO", "0")))
+    lao_chunk_size = int(os.environ.get("LAO_CHUNK_SIZE", 64))
+    lao_d_kq = int(os.environ.get("LAO_D_KQ", 16))
+    lao_d_lao = int(os.environ.get("LAO_D_LAO", model_dim))
+    lao_score_alpha = float(os.environ.get("LAO_SCORE_ALPHA", 1.0))
+    lao_bias_softcap = float(os.environ.get("LAO_BIAS_SOFTCAP", 0.0))
+    lao_smoothing_steps = int(os.environ.get("LAO_SMOOTHING_STEPS", 1))
+    lao_pooling_type = os.environ.get("LAO_POOLING_TYPE", "mean")
+    lao_freeze_k_proj = bool(int(os.environ.get("LAO_FREEZE_K_PROJ", "0")))
+    use_ccm = bool(int(os.environ.get("USE_CCM", "0")))
+    ccm_chunk_size = int(os.environ.get("CCM_CHUNK_SIZE", 64))
+    ccm_d_mem = int(os.environ.get("CCM_D_MEM", model_dim // num_heads))
+    ccm_num_slots = int(os.environ.get("CCM_NUM_SLOTS", "1"))
+    ccm_inject_stage = os.environ.get("CCM_INJECT_STAGE", "post")
+    ccm_pooling_type = os.environ.get("CCM_POOLING_TYPE", "mean")
+    use_cam = bool(int(os.environ.get("USE_CAM", "0")))
+    cam_chunk_size = int(os.environ.get("CAM_CHUNK_SIZE", 64))
+    cam_num_slots = int(os.environ.get("CAM_NUM_SLOTS", "1"))
+    cam_score_alpha = float(os.environ.get("CAM_SCORE_ALPHA", "1.0"))
+    cam_pooling_type = os.environ.get("CAM_POOLING_TYPE", "mean")
+    use_crm = bool(int(os.environ.get("USE_CRM", "0")))
+    crm_chunk_size = int(os.environ.get("CRM_CHUNK_SIZE", 64))
+    crm_d_mem = int(os.environ.get("CRM_D_MEM", model_dim // num_heads))
+    crm_pooling_type = os.environ.get("CRM_POOLING_TYPE", "mean")
+    use_crs = bool(int(os.environ.get("USE_CRS", "0")))
+    crs_chunk_size = int(os.environ.get("CRS_CHUNK_SIZE", 64))
+    crs_pooling_type = os.environ.get("CRS_POOLING_TYPE", "mean")
+    use_cmod = bool(int(os.environ.get("USE_CMOD", "0")))
+    cmod_chunk_size = int(os.environ.get("CMOD_CHUNK_SIZE", 64))
+    cmod_pooling_type = os.environ.get("CMOD_POOLING_TYPE", "mean")
+    cmod_recurrence_type = os.environ.get("CMOD_RECURRENCE_TYPE", "gru")
+    cmod_stage = os.environ.get("CMOD_STAGE", "all")
+    enable_torch_compile = bool(
+        int(os.environ.get("ENABLE_TORCH_COMPILE", "0" if os.environ.get("USE_LAO", "0") == "1" else "1"))
+    )
 
     # Optimizer hyperparameters.
     embed_lr = float(os.environ.get("EMBED_LR", 0.6))
@@ -204,12 +266,18 @@ def build_sentencepiece_luts(
     )
 
 
-def load_validation_tokens(pattern: str, seq_len: int) -> Tensor:
+def load_validation_tokens(pattern: str, seq_len: int, token_limit: int = 0) -> Tensor:
     files = [Path(p) for p in sorted(glob.glob(pattern))]
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {pattern}")
     # The export pipeline writes the fixed first-50k-doc validation set to fineweb_val_*.
     tokens = torch.cat([load_data_shard(file) for file in files]).contiguous()
+    if token_limit > 0:
+        capped = min(tokens.numel() - 1, token_limit)
+        usable_cap = (capped // seq_len) * seq_len
+        if usable_cap <= 0:
+            raise ValueError(f"VAL_TOKEN_LIMIT={token_limit} is too small for TRAIN_SEQ_LEN={seq_len}")
+        tokens = tokens[: usable_cap + 1].contiguous()
     usable = ((tokens.numel() - 1) // seq_len) * seq_len
     if usable <= 0:
         raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={seq_len}")
@@ -580,7 +648,14 @@ class CausalSelfAttention(nn.Module):
         self.q_gain = nn.Parameter(torch.full((num_heads,), qk_gain_init, dtype=torch.float32))
         self.rotary = Rotary(self.head_dim, base=rope_base)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        prior: AttentionPrior | None = None,
+        memory: CompletedChunkAttentionMemory | None = None,
+    ) -> Tensor:
+        if prior is not None and memory is not None:
+            raise ValueError("LAO prior and chunk attention memory cannot be enabled together")
         bsz, seqlen, dim = x.shape
         q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
@@ -591,14 +666,10 @@ class CausalSelfAttention(nn.Module):
         q = apply_rotary_emb(q, cos, sin)
         k = apply_rotary_emb(k, cos, sin)
         q = q * self.q_gain.to(dtype=q.dtype)[None, :, None, None]
-        y = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=None,
-            is_causal=True,
-            enable_gqa=(self.num_kv_heads != self.num_heads),
-        )
+        if memory is not None:
+            y = completed_chunk_memory_attention(q, k, v, memory, enable_gqa=(self.num_kv_heads != self.num_heads))
+        else:
+            y = lao_attention(q, k, v, prior, enable_gqa=(self.num_kv_heads != self.num_heads))
         y = y.transpose(1, 2).contiguous().reshape(bsz, seqlen, dim)
         return self.proj(y)
 
@@ -636,12 +707,64 @@ class Block(nn.Module):
         self.mlp_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
         self.resid_mix = nn.Parameter(torch.stack((torch.ones(dim), torch.zeros(dim))).float())
 
-    def forward(self, x: Tensor, x0: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        x0: Tensor,
+        lao: LAO | None = None,
+        chunk_memory: CompletedChunkMemory | None = None,
+        chunk_attention_memory: CompletedChunkAttentionMemoryModule | None = None,
+        chunk_recurrent_memory: CompletedChunkRecurrentMemory | None = None,
+        chunk_recurrent_state: CompletedChunkRecurrentState | None = None,
+        chunk_modulation: CompletedChunkModulation | None = None,
+        chunk_memory_inject_stage: str = "post",
+    ) -> Tensor:
         mix = self.resid_mix.to(dtype=x.dtype)
         x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
+        if chunk_memory is not None and chunk_attention_memory is not None:
+            raise ValueError("Completed-chunk residual memory and attention memory cannot be enabled together")
+        if chunk_memory is not None and chunk_recurrent_memory is not None:
+            raise ValueError("Completed-chunk residual memory and recurrent memory cannot be enabled together")
+        if chunk_attention_memory is not None and chunk_recurrent_memory is not None:
+            raise ValueError("Chunk attention memory and recurrent memory cannot be enabled together")
+        if chunk_memory is not None and chunk_recurrent_state is not None:
+            raise ValueError("Completed-chunk residual memory and recurrent state cannot be enabled together")
+        if chunk_attention_memory is not None and chunk_recurrent_state is not None:
+            raise ValueError("Chunk attention memory and recurrent state cannot be enabled together")
+        if chunk_recurrent_memory is not None and chunk_recurrent_state is not None:
+            raise ValueError("Chunk recurrent memory and chunk recurrent state cannot be enabled together")
+        if chunk_memory is not None and chunk_modulation is not None:
+            raise ValueError("Completed-chunk residual memory and chunk modulation cannot be enabled together")
+        if chunk_attention_memory is not None and chunk_modulation is not None:
+            raise ValueError("Chunk attention memory and chunk modulation cannot be enabled together")
+        if chunk_recurrent_memory is not None and chunk_modulation is not None:
+            raise ValueError("Chunk recurrent memory and chunk modulation cannot be enabled together")
+        if chunk_recurrent_state is not None and chunk_modulation is not None:
+            raise ValueError("Chunk recurrent state and chunk modulation cannot be enabled together")
+        if chunk_memory_inject_stage not in {"pre", "post"}:
+            raise ValueError(f"Unsupported chunk_memory_inject_stage: {chunk_memory_inject_stage}")
+        normed = self.attn_norm(x)
+        memory_out = chunk_memory(normed) if chunk_memory is not None else None
+        attention_memory = chunk_attention_memory(normed) if chunk_attention_memory is not None else None
+        recurrent_memory_out = chunk_recurrent_memory(normed) if chunk_recurrent_memory is not None else None
+        recurrent_state_out = chunk_recurrent_state(normed) if chunk_recurrent_state is not None else None
+        if memory_out is not None and chunk_memory_inject_stage == "pre":
+            x = x + memory_out
+            normed = self.attn_norm(x)
+        prior = lao(x) if lao is not None else None
+        attn_out = self.attn(normed, prior=prior, memory=attention_memory)
         x = x + self.attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
-        x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
+        if memory_out is not None and chunk_memory_inject_stage == "post":
+            x = x + memory_out
+        if recurrent_memory_out is not None:
+            x = x + recurrent_memory_out
+        if recurrent_state_out is not None:
+            x = x + recurrent_state_out
+        mlp_input = self.mlp_norm(x)
+        if chunk_modulation is not None:
+            scale, shift = chunk_modulation(mlp_input)
+            mlp_input = mlp_input * (1.0 + scale) + shift
+        x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(mlp_input)
         return x
 
 
@@ -659,13 +782,66 @@ class GPT(nn.Module):
         logit_softcap: float,
         rope_base: float,
         qk_gain_init: float,
+        lao_config: LAOConfig | None = None,
+        chunk_memory_config: CompletedChunkMemoryConfig | None = None,
+        chunk_attention_memory_config: CompletedChunkAttentionMemoryConfig | None = None,
+        chunk_recurrent_memory_config: CompletedChunkRecurrentMemoryConfig | None = None,
+        chunk_recurrent_state_config: CompletedChunkRecurrentStateConfig | None = None,
+        chunk_modulation_config: CompletedChunkModulationConfig | None = None,
+        chunk_modulation_stage: str = "all",
+        chunk_memory_inject_stage: str = "post",
     ):
         super().__init__()
         if logit_softcap <= 0.0:
             raise ValueError(f"logit_softcap must be positive, got {logit_softcap}")
+        enabled_alternatives = sum(
+            config is not None
+            for config in (
+                lao_config,
+                chunk_memory_config,
+                chunk_attention_memory_config,
+                chunk_recurrent_memory_config,
+                chunk_recurrent_state_config,
+                chunk_modulation_config,
+            )
+        )
+        if enabled_alternatives > 1:
+            raise ValueError(
+                "LAO, completed-chunk memory, chunk attention memory, chunk recurrent memory, chunk recurrent state, and chunk modulation are mutually exclusive"
+            )
+        if chunk_memory_inject_stage not in {"pre", "post"}:
+            raise ValueError(f"Unsupported chunk_memory_inject_stage: {chunk_memory_inject_stage}")
+        if chunk_modulation_stage not in {"all", "decoder"}:
+            raise ValueError(f"Unsupported chunk_modulation_stage: {chunk_modulation_stage}")
         self.tie_embeddings = tie_embeddings
         self.tied_embed_init_std = tied_embed_init_std
         self.logit_softcap = logit_softcap
+        self.lao = LAO(model_dim, lao_config) if lao_config is not None else None
+        self.chunk_memory = (
+            CompletedChunkMemory(model_dim, chunk_memory_config) if chunk_memory_config is not None else None
+        )
+        self.chunk_attention_memory = (
+            CompletedChunkAttentionMemoryModule(model_dim, chunk_attention_memory_config)
+            if chunk_attention_memory_config is not None
+            else None
+        )
+        self.chunk_recurrent_memory = (
+            CompletedChunkRecurrentMemory(model_dim, chunk_recurrent_memory_config)
+            if chunk_recurrent_memory_config is not None
+            else None
+        )
+        self.chunk_recurrent_state = (
+            CompletedChunkRecurrentState(model_dim, chunk_recurrent_state_config)
+            if chunk_recurrent_state_config is not None
+            else None
+        )
+        self.chunk_modulation = (
+            CompletedChunkModulation(model_dim, chunk_modulation_config)
+            if chunk_modulation_config is not None
+            else None
+        )
+        self.chunk_modulation_stage = chunk_modulation_stage
+        self.chunk_memory_inject_stage = chunk_memory_inject_stage
         self.tok_emb = nn.Embedding(vocab_size, model_dim)
         self.num_encoder_layers = num_layers // 2
         self.num_decoder_layers = num_layers - self.num_encoder_layers
@@ -697,7 +873,7 @@ class GPT(nn.Module):
             if isinstance(module, nn.Linear) and getattr(module, "_zero_init", False):
                 nn.init.zeros_(module.weight)
 
-    def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
+    def forward_logits(self, input_ids: Tensor) -> Tensor:
         x = self.tok_emb(input_ids)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
@@ -705,22 +881,45 @@ class GPT(nn.Module):
 
         # First half stores skips; second half reuses them in reverse order.
         for i in range(self.num_encoder_layers):
-            x = self.blocks[i](x, x0)
+            x = self.blocks[i](
+                x,
+                x0,
+                lao=self.lao,
+                chunk_memory=self.chunk_memory,
+                chunk_attention_memory=self.chunk_attention_memory,
+                chunk_recurrent_memory=self.chunk_recurrent_memory,
+                chunk_recurrent_state=self.chunk_recurrent_state,
+                chunk_modulation=self.chunk_modulation if self.chunk_modulation_stage == "all" else None,
+                chunk_memory_inject_stage=self.chunk_memory_inject_stage,
+            )
             skips.append(x)
         for i in range(self.num_decoder_layers):
             if skips:
                 x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
-            x = self.blocks[self.num_encoder_layers + i](x, x0)
+            x = self.blocks[self.num_encoder_layers + i](
+                x,
+                x0,
+                lao=self.lao,
+                chunk_memory=self.chunk_memory,
+                chunk_attention_memory=self.chunk_attention_memory,
+                chunk_recurrent_memory=self.chunk_recurrent_memory,
+                chunk_recurrent_state=self.chunk_recurrent_state,
+                chunk_modulation=self.chunk_modulation,
+                chunk_memory_inject_stage=self.chunk_memory_inject_stage,
+            )
 
-        x = self.final_norm(x).reshape(-1, x.size(-1))
-        targets = target_ids.reshape(-1)
+        x = self.final_norm(x)
         if self.tie_embeddings:
             logits_proj = F.linear(x, self.tok_emb.weight)
         else:
             if self.lm_head is None:
                 raise RuntimeError("lm_head is required when tie_embeddings=False")
             logits_proj = self.lm_head(x)
-        logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
+        return self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
+
+    def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
+        logits = self.forward_logits(input_ids).reshape(-1, self.tok_emb.num_embeddings)
+        targets = target_ids.reshape(-1)
         return F.cross_entropy(logits.float(), targets, reduction="mean")
 
 
@@ -733,7 +932,8 @@ def main() -> None:
 
     code = Path(__file__).read_text(encoding="utf-8")
     args = Hyperparameters()
-    zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5)
+    if args.enable_torch_compile:
+        zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5)
 
     # -----------------------------
     # DISTRIBUTED + CUDA SETUP
@@ -753,6 +953,8 @@ def main() -> None:
         raise RuntimeError("CUDA is required")
     device = torch.device("cuda", local_rank)
     torch.cuda.set_device(device)
+    if args.use_lao and args.enable_torch_compile and lao_flex_attention_requested():
+        prime_lao_flex_attention_cache(device, args.train_seq_len)
     if distributed:
         dist.init_process_group(backend="nccl", device_id=device)
         dist.barrier()
@@ -811,18 +1013,84 @@ def main() -> None:
         )
     dataset_dir = Path(args.data_path).resolve()
     actual_train_files = len(list(dataset_dir.glob("fineweb_train_*.bin")))
-    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len)
+    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len, args.val_token_limit)
     base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
         sp, args.vocab_size, device
     )
     log0(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
     log0(f"train_loader:dataset:{dataset_dir.name} train_shards:{actual_train_files}")
     log0(f"val_loader:shards pattern={args.val_files} tokens:{val_tokens.numel() - 1}")
+    if args.val_token_limit > 0:
+        log0(f"val_token_limit:{args.val_token_limit}")
 
     # -----------------------------
     # MODEL + OPTIMIZER SETUP
     # -----------------------------
 
+    lao_config = (
+        LAOConfig(
+            chunk_size=args.lao_chunk_size,
+            d_kq=args.lao_d_kq,
+            d_lao=args.lao_d_lao,
+            smoothing_steps=args.lao_smoothing_steps,
+            num_heads=args.num_heads,
+            score_alpha=args.lao_score_alpha,
+            bias_softcap=args.lao_bias_softcap,
+            pooling_type=args.lao_pooling_type,
+        )
+        if args.use_lao
+        else None
+    )
+    ccm_config = (
+        CompletedChunkMemoryConfig(
+            chunk_size=args.ccm_chunk_size,
+            d_mem=args.ccm_d_mem,
+            num_heads=args.num_heads,
+            num_slots=args.ccm_num_slots,
+            pooling_type=args.ccm_pooling_type,
+        )
+        if args.use_ccm
+        else None
+    )
+    cam_config = (
+        CompletedChunkAttentionMemoryConfig(
+            chunk_size=args.cam_chunk_size,
+            num_heads=args.num_heads,
+            head_dim=args.model_dim // args.num_heads,
+            num_slots=args.cam_num_slots,
+            score_alpha=args.cam_score_alpha,
+            pooling_type=args.cam_pooling_type,
+        )
+        if args.use_cam
+        else None
+    )
+    crm_config = (
+        CompletedChunkRecurrentMemoryConfig(
+            chunk_size=args.crm_chunk_size,
+            d_mem=args.crm_d_mem,
+            num_heads=args.num_heads,
+            pooling_type=args.crm_pooling_type,
+        )
+        if args.use_crm
+        else None
+    )
+    crs_config = (
+        CompletedChunkRecurrentStateConfig(
+            chunk_size=args.crs_chunk_size,
+            pooling_type=args.crs_pooling_type,
+        )
+        if args.use_crs
+        else None
+    )
+    cmod_config = (
+        CompletedChunkModulationConfig(
+            chunk_size=args.cmod_chunk_size,
+            pooling_type=args.cmod_pooling_type,
+            recurrence_type=args.cmod_recurrence_type,
+        )
+        if args.use_cmod
+        else None
+    )
     base_model = GPT(
         vocab_size=args.vocab_size,
         num_layers=args.num_layers,
@@ -835,13 +1103,23 @@ def main() -> None:
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
         qk_gain_init=args.qk_gain_init,
+        lao_config=lao_config,
+        chunk_memory_config=ccm_config,
+        chunk_attention_memory_config=cam_config,
+        chunk_recurrent_memory_config=crm_config,
+        chunk_recurrent_state_config=crs_config,
+        chunk_modulation_config=cmod_config,
+        chunk_modulation_stage=args.cmod_stage,
+        chunk_memory_inject_stage=args.ccm_inject_stage,
     ).to(device).bfloat16()
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
             module.float()
     restore_low_dim_params_to_fp32(base_model)
-    compiled_model = torch.compile(base_model, dynamic=False, fullgraph=True)
-    model: nn.Module = DDP(compiled_model, device_ids=[local_rank], broadcast_buffers=False) if distributed else compiled_model
+    runtime_model = (
+        torch.compile(base_model, dynamic=False, fullgraph=True) if args.enable_torch_compile else base_model
+    )
+    model: nn.Module = DDP(runtime_model, device_ids=[local_rank], broadcast_buffers=False) if distributed else runtime_model
 
     # Optimizer split:
     # - token embedding (Adam) uses EMBED_LR
@@ -849,10 +1127,37 @@ def main() -> None:
     # - matrix params in transformer blocks use MATRIX_LR via Muon
     # - vectors/scalars use SCALAR_LR via Adam
     block_named_params = list(base_model.blocks.named_parameters())
+    if base_model.lao is not None:
+        block_named_params.extend((f"lao.{name}", param) for name, param in base_model.lao.named_parameters())
+    if base_model.chunk_memory is not None:
+        block_named_params.extend(
+            (f"chunk_memory.{name}", param) for name, param in base_model.chunk_memory.named_parameters()
+        )
+    if base_model.chunk_attention_memory is not None:
+        block_named_params.extend(
+            (f"chunk_attention_memory.{name}", param)
+            for name, param in base_model.chunk_attention_memory.named_parameters()
+        )
+    if base_model.chunk_recurrent_memory is not None:
+        block_named_params.extend(
+            (f"chunk_recurrent_memory.{name}", param)
+            for name, param in base_model.chunk_recurrent_memory.named_parameters()
+        )
+    if base_model.chunk_recurrent_state is not None:
+        block_named_params.extend(
+            (f"chunk_recurrent_state.{name}", param)
+            for name, param in base_model.chunk_recurrent_state.named_parameters()
+        )
+    if base_model.chunk_modulation is not None:
+        block_named_params.extend(
+            (f"chunk_modulation.{name}", param) for name, param in base_model.chunk_modulation.named_parameters()
+        )
     matrix_params = [
         p
         for name, p in block_named_params
-        if p.ndim == 2 and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+        if p.ndim == 2
+        and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+        and not (args.lao_freeze_k_proj and name == "lao.k_proj.weight")
     ]
     scalar_params = [
         p
@@ -896,7 +1201,41 @@ def main() -> None:
     log0(f"model_params:{n_params}")
     log0(f"world_size:{world_size} grad_accum_steps:{grad_accum_steps}")
     log0("sdp_backends:cudnn=False flash=True mem_efficient=False math=False")
+    log0(f"torch_compile:{args.enable_torch_compile}")
     log0(f"attention_mode:gqa num_heads:{args.num_heads} num_kv_heads:{args.num_kv_heads}")
+    if lao_config is not None:
+        log0(
+            f"lao:enabled chunk_size:{lao_config.chunk_size} d_kq:{lao_config.d_kq} "
+            f"d_lao:{lao_config.d_lao} score_alpha:{lao_config.score_alpha} "
+            f"bias_softcap:{lao_config.bias_softcap} smoothing_steps:{lao_config.smoothing_steps} "
+            f"freeze_k_proj:{args.lao_freeze_k_proj}"
+        )
+    if ccm_config is not None:
+        log0(
+            f"ccm:enabled chunk_size:{ccm_config.chunk_size} d_mem:{ccm_config.d_mem} "
+            f"num_slots:{ccm_config.num_slots} "
+            f"inject_stage:{args.ccm_inject_stage} "
+            f"pooling_type:{ccm_config.pooling_type}"
+        )
+    if cam_config is not None:
+        log0(
+            f"cam:enabled chunk_size:{cam_config.chunk_size} head_dim:{cam_config.head_dim} "
+            f"num_slots:{cam_config.num_slots} score_alpha:{cam_config.score_alpha} "
+            f"pooling_type:{cam_config.pooling_type}"
+        )
+    if crm_config is not None:
+        log0(
+            f"crm:enabled chunk_size:{crm_config.chunk_size} d_mem:{crm_config.d_mem} "
+            f"pooling_type:{crm_config.pooling_type}"
+        )
+    if crs_config is not None:
+        log0(f"crs:enabled chunk_size:{crs_config.chunk_size} pooling_type:{crs_config.pooling_type}")
+    if cmod_config is not None:
+        log0(
+            f"cmod:enabled chunk_size:{cmod_config.chunk_size} "
+            f"stage:{args.cmod_stage} pooling_type:{cmod_config.pooling_type} "
+            f"recurrence_type:{cmod_config.recurrence_type}"
+        )
     log0(
         f"tie_embeddings:{args.tie_embeddings} embed_lr:{token_lr} "
         f"head_lr:{args.head_lr if base_model.lm_head is not None else 0.0} "
@@ -912,6 +1251,10 @@ def main() -> None:
     # -----------------------------
     # DATA LOADER & MODEL WARMUP
     # -----------------------------
+
+    if args.use_lao and lao_custom_op_requested() and lao_cpp_extension_requested():
+        prime_lao_cpp_extension(device)
+        log0("lao_custom_op_prewarm:cpp_extension_ready")
 
     train_loader = DistributedTokenLoader(args.train_files, rank, world_size, device)
 
@@ -970,6 +1313,7 @@ def main() -> None:
     t0 = time.perf_counter()
 
     step = 0
+    current_lr_scale = 1.0
     while True:
         last_step = step == args.iterations or (stop_after_step is not None and step >= stop_after_step)
 
@@ -991,7 +1335,38 @@ def main() -> None:
             )
             log0(
                 f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
-                f"train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms / max(step, 1):.2f}ms"
+                f"train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms / max(step, 1):.2f}ms "
+                f"lr_scale:{current_lr_scale:.6f}"
+                + (
+                    f" lao_k_proj_norm:{base_model.lao.k_proj.weight.float().norm().item():.6f}"
+                    if base_model.lao is not None
+                    else ""
+                )
+                + (
+                    f" ccm_out_proj_norm:{base_model.chunk_memory.out_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_memory is not None
+                    else ""
+                )
+                + (
+                    f" cam_k_proj_norm:{base_model.chunk_attention_memory.k_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_attention_memory is not None
+                    else ""
+                )
+                + (
+                    f" crm_out_proj_norm:{base_model.chunk_recurrent_memory.out_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_recurrent_memory is not None
+                    else ""
+                )
+                + (
+                    f" crs_out_proj_norm:{base_model.chunk_recurrent_state.out_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_recurrent_state is not None
+                    else ""
+                )
+                + (
+                    f" cmod_proj_norm:{base_model.chunk_modulation.mod_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_modulation is not None
+                    else ""
+                )
             )
             torch.cuda.synchronize()
             t0 = time.perf_counter()
@@ -1006,6 +1381,7 @@ def main() -> None:
 
         elapsed_ms = training_time_ms + 1000.0 * (time.perf_counter() - t0)
         scale = lr_mul(step, elapsed_ms)
+        current_lr_scale = scale
         zero_grad_all()
         train_loss = torch.zeros((), device=device)
         for micro_step in range(grad_accum_steps):
@@ -1042,7 +1418,38 @@ def main() -> None:
         if should_log_train:
             log0(
                 f"step:{step}/{args.iterations} train_loss:{train_loss.item():.4f} "
-                f"train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms / step:.2f}ms"
+                f"train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms / step:.2f}ms "
+                f"lr_scale:{current_lr_scale:.6f}"
+                + (
+                    f" lao_k_proj_norm:{base_model.lao.k_proj.weight.float().norm().item():.6f}"
+                    if base_model.lao is not None
+                    else ""
+                )
+                + (
+                    f" ccm_out_proj_norm:{base_model.chunk_memory.out_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_memory is not None
+                    else ""
+                )
+                + (
+                    f" cam_k_proj_norm:{base_model.chunk_attention_memory.k_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_attention_memory is not None
+                    else ""
+                )
+                + (
+                    f" crm_out_proj_norm:{base_model.chunk_recurrent_memory.out_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_recurrent_memory is not None
+                    else ""
+                )
+                + (
+                    f" crs_out_proj_norm:{base_model.chunk_recurrent_state.out_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_recurrent_state is not None
+                    else ""
+                )
+                + (
+                    f" cmod_proj_norm:{base_model.chunk_modulation.mod_proj.weight.float().norm().item():.6f}"
+                    if base_model.chunk_modulation is not None
+                    else ""
+                )
             )
 
         # Needed to sync whether we've reached the wallclock cap.
@@ -1117,6 +1524,18 @@ def main() -> None:
         f"eval_time:{1000.0 * (time.perf_counter() - t_qeval):.0f}ms"
     )
     log0(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
+    if base_model.lao is not None:
+        log0(f"final_lao_k_proj_norm:{base_model.lao.k_proj.weight.float().norm().item():.8f}")
+    if base_model.chunk_memory is not None:
+        log0(f"final_ccm_out_proj_norm:{base_model.chunk_memory.out_proj.weight.float().norm().item():.8f}")
+    if base_model.chunk_attention_memory is not None:
+        log0(f"final_cam_k_proj_norm:{base_model.chunk_attention_memory.k_proj.weight.float().norm().item():.8f}")
+    if base_model.chunk_recurrent_memory is not None:
+        log0(f"final_crm_out_proj_norm:{base_model.chunk_recurrent_memory.out_proj.weight.float().norm().item():.8f}")
+    if base_model.chunk_recurrent_state is not None:
+        log0(f"final_crs_out_proj_norm:{base_model.chunk_recurrent_state.out_proj.weight.float().norm().item():.8f}")
+    if base_model.chunk_modulation is not None:
+        log0(f"final_cmod_proj_norm:{base_model.chunk_modulation.mod_proj.weight.float().norm().item():.8f}")
 
     if distributed:
         dist.destroy_process_group()
